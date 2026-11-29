@@ -50,24 +50,23 @@ output "bucket_arn" {
   value = aws_s3_bucket.lab_bucket.arn
 }
 # =============================================================================
-#  EXPERIMENT 5  --  the "after" state.
+#  EXPERIMENT 5  --  remediation, iteration 2
 #
-#  HOW TO USE: once SonarQube has reported the two findings and you have
-#  screenshotted them, append everything below to main.tf:
-#
-#      cat main-fixed.tf.txt >> main.tf
-#
-#  Then commit, push, and run terraform apply. Plan should show 4 to add.
+#  Iteration 1 fixed both findings on the main bucket, but introduced a new
+#  logging bucket which the next scan flagged with the SAME two rules.
+#  Every new resource must satisfy the same policy.
 # =============================================================================
+
+data "aws_caller_identity" "current" {}
 
 # ---------- Logging bucket ----------
 resource "aws_s3_bucket" "log_bucket" {
   bucket = "${var.bucket_name}-logs"
 }
 
-# Allow the S3 log-delivery service to write objects into the logging bucket.
-# (ACL-based log delivery no longer works on buckets created after Apr 2023,
-#  because Object Ownership defaults to BucketOwnerEnforced. Use a policy.)
+# One policy for the logging bucket, doing two jobs:
+#   1. let the S3 log-delivery service write into it
+#   2. deny any request that does not arrive over TLS   (terraform:S6249)
 resource "aws_s3_bucket_policy" "log_bucket_policy" {
   bucket = aws_s3_bucket.log_bucket.id
 
@@ -82,10 +81,28 @@ resource "aws_s3_bucket_policy" "log_bucket_policy" {
         Resource  = "${aws_s3_bucket.log_bucket.arn}/*"
         Condition = {
           ArnLike = {
-            "aws:SourceArn" = aws_s3_bucket.lab_bucket.arn
+            "aws:SourceArn" = [
+              aws_s3_bucket.lab_bucket.arn,
+              aws_s3_bucket.log_bucket.arn
+            ]
           }
           StringEquals = {
             "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+          }
+        }
+      },
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.log_bucket.arn,
+          "${aws_s3_bucket.log_bucket.arn}/*"
+        ]
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
           }
         }
       }
@@ -93,10 +110,8 @@ resource "aws_s3_bucket_policy" "log_bucket_policy" {
   })
 }
 
-data "aws_caller_identity" "current" {}
-
-# ---------- Fix 1: enable access logging on the main bucket ----------
-# Resolves: "Make sure that disabling logging is safe here."  (terraform:S6258)
+# ---------- Fix 1: access logging on the main bucket ----------
+# Resolves terraform:S6258 on lab_bucket
 resource "aws_s3_bucket_logging" "lab_bucket_logging" {
   bucket        = aws_s3_bucket.lab_bucket.id
   target_bucket = aws_s3_bucket.log_bucket.id
@@ -105,8 +120,8 @@ resource "aws_s3_bucket_logging" "lab_bucket_logging" {
   depends_on = [aws_s3_bucket_policy.log_bucket_policy]
 }
 
-# ---------- Fix 2: deny any request that is not over HTTPS ----------
-# Resolves: "No bucket policy enforces HTTPS-only access."  (terraform:S6249)
+# ---------- Fix 2: HTTPS-only on the main bucket ----------
+# Resolves terraform:S6249 on lab_bucket
 resource "aws_s3_bucket_policy" "lab_bucket_https_only" {
   bucket = aws_s3_bucket.lab_bucket.id
 
@@ -130,4 +145,14 @@ resource "aws_s3_bucket_policy" "lab_bucket_https_only" {
       }
     ]
   })
+}
+
+# ---------- Fix 3: the logging bucket needs logging too ----------
+# Resolves terraform:S6258 on log_bucket
+resource "aws_s3_bucket_logging" "log_bucket_logging" {
+  bucket        = aws_s3_bucket.log_bucket.id
+  target_bucket = aws_s3_bucket.log_bucket.id
+  target_prefix = "self-logs/"
+
+  depends_on = [aws_s3_bucket_policy.log_bucket_policy]
 }
